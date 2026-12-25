@@ -281,62 +281,36 @@ class MotionController:
         return min(seconds, remaining)
 
     def call(self, client, request, keep=None, *, timeout_sec=None):
-        """Call one service while serializing the non-reentrant ROS executor."""
-        with self.rpc_lock:
-            if timeout_sec is None:
-                available = client.wait_for_service(timeout_sec=self.budget(1))
-            else:
-                available = client.service_is_ready()
-            if not available:
-                raise RuntimeError(f"服务不可用：{client.srv_name}")
-            setting_mode = isinstance(request, SetMcAction.Request)
-            header = request.header if setting_mode else request.request.header
-            header.stamp = self.node.get_clock().now().to_msg()
-            future = client.call_async(request)
-            try:
-                if timeout_sec is not None:
-                    self.executor.spin_until_future_complete(future, timeout_sec=timeout_sec)
-                elif keep is None:
-                    self.executor.spin_until_future_complete(future, timeout_sec=self.budget(2))
-                else:
-                    period = 1 / waist.RATE_HZ
-                    next_tick = time.monotonic()
-                    deadline = next_tick + self.budget(2)
-                    while not future.done():
-                        now = time.monotonic()
-                        if now >= deadline:
-                            break
-                        if now >= next_tick:
-                            keep()
-                            next_tick = next_tick + period if next_tick + period > now else now + period
-                        remaining = min(next_tick, deadline) - time.monotonic()
-                        self.executor.spin_once(timeout_sec=self.budget(max(0, remaining)))
-                if timeout_sec is None:
-                    self.budget(0)
-                if not future.done():
-                    raise RuntimeError(f"服务超时：{client.srv_name}")
-                return future.result()
-            finally:
-                if not future.done():
-                    client.remove_pending_request(future)
+        """One service call; *keep* runs at 100 Hz while it is pending (the waist's hold frames).
 
-    def call(self, client, request, keep=None):
-        """One service call; *keep* runs at 100 Hz while it is pending (the waist's hold frames)."""
-        available = client.wait_for_service(timeout_sec=self.budget(1))
-        self.budget(0)
+        *timeout_sec* replaces the usual discovery and reply waits for live servo calls.
+        """
+        if timeout_sec is None:
+            available = client.wait_for_service(timeout_sec=self.budget(1))
+            self.budget(0)
+        else:
+            available = client.service_is_ready()
         setting_mode = isinstance(request, SetMcAction.Request)
         entering_upper = setting_mode and request.command.action_desc == waist.CUSTOM_UPPER[0]
         # A stop can arrive during service discovery. Serialize only entry dispatch with stop_move.
+        # Servo paths call in here holding self.lock, so self.lock always comes before rpc_lock.
         with self.lock if entering_upper else nullcontext():
             if entering_upper and self.cancel.is_set():
                 raise MotionCancelled()
             if not available:
                 raise RuntimeError(f"服务不可用：{client.srv_name}")
-            header = request.header if setting_mode else request.request.header
-            header.stamp = self.node.get_clock().now().to_msg()
-            future = client.call_async(request)
+            self.rpc_lock.acquire()
+            try:
+                header = request.header if setting_mode else request.request.header
+                header.stamp = self.node.get_clock().now().to_msg()
+                future = client.call_async(request)
+            except BaseException:
+                self.rpc_lock.release()
+                raise
         try:
-            if keep is None:
+            if timeout_sec is not None:
+                self.executor.spin_until_future_complete(future, timeout_sec=timeout_sec)
+            elif keep is None:
                 self.executor.spin_until_future_complete(future, timeout_sec=self.budget(2))
             else:
                 period = 1 / waist.RATE_HZ
@@ -351,13 +325,17 @@ class MotionController:
                         next_tick = next_tick + period if next_tick + period > now else now + period
                     remaining = min(next_tick, deadline) - time.monotonic()
                     self.executor.spin_once(timeout_sec=self.budget(max(0, remaining)))
-            self.budget(0)
+            if timeout_sec is None:
+                self.budget(0)
             if not future.done():
                 raise RuntimeError(f"服务超时：{client.srv_name}")
             return future.result()
         finally:
-            if not future.done():
-                client.remove_pending_request(future)
+            try:
+                if not future.done():
+                    client.remove_pending_request(future)
+            finally:
+                self.rpc_lock.release()
 
     def read_mode(self, keep=None):
         response = self.call(self.mode, GetMcAction.Request(), keep)

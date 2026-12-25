@@ -27,8 +27,8 @@ def load_motion_module():
 
     msg = stub_module("aimdk_msgs.msg", **{
         name: type(name, (), {}) for name in (
-            "CommonState", "McActionStatus", "McFormState", "McInputAction",
-            "McLocomotionVelocity")
+            "CommonState", "JointCommand", "JointStateArray", "McActionStatus", "McCustomJointCommand",
+            "McFormState", "McInputAction", "McLocomotionVelocity")
     })
     msg.McInputAction.INPUTACTION_ADD = 1
     msg.McInputAction.INPUTACTION_DELETE = 2
@@ -37,12 +37,14 @@ def load_motion_module():
     })
     rclpy = stub_module("rclpy", create_node=lambda *_args, **_kwargs: None)
     executors = stub_module("rclpy.executors", SingleThreadedExecutor=Stub)
+    qos = stub_module("rclpy.qos", QoSProfile=Stub, ReliabilityPolicy=Stub, qos_profile_sensor_data=None)
     aimdk = stub_module("aimdk_msgs", msg=msg, srv=srv)
     spec = importlib.util.spec_from_file_location("_q1_motion_servo_test", Q1 / "motion.py")
     module = importlib.util.module_from_spec(spec)
     replacements = {
         "rclpy": rclpy,
         "rclpy.executors": executors,
+        "rclpy.qos": qos,
         "aimdk_msgs": aimdk,
         "aimdk_msgs.msg": msg,
         "aimdk_msgs.srv": srv,
@@ -57,6 +59,7 @@ class MotionServoOwnershipTest(unittest.TestCase):
         controller = motion_module.MotionController.__new__(motion_module.MotionController)
         controller.lock = threading.Lock()
         controller.state = {"state": "idle", "busy": False}
+        controller.held = controller.pending = None
         controller.servo_enabled = True
         controller.servo_last_seq = 10
         controller.servo_external_motion = True
@@ -168,7 +171,8 @@ class MotionServoOwnershipTest(unittest.TestCase):
         completion.__enter__ = Mock(return_value=completion)
         completion.__exit__ = Mock(return_value=False)
         with patch.object(controller, "move", return_value={}):
-            controller.run("move", {}, completion)
+            controller.pending = completion  # handle() stores it for the worker
+            controller.run("move", {})
 
         self.assertFalse(controller.servo_rearm_required)
         self.assertEqual(controller.state["state"], "completed")
@@ -185,7 +189,8 @@ class MotionServoOwnershipTest(unittest.TestCase):
         completion.__enter__ = Mock(return_value=completion)
         completion.__exit__ = Mock(return_value=False)
         with patch.object(controller, "move", side_effect=RuntimeError("cleanup failed")):
-            controller.run("move", {}, completion)
+            controller.pending = completion  # handle() stores it for the worker
+            controller.run("move", {})
 
         self.assertTrue(controller.servo_rearm_required)
         self.assertEqual(controller.state["state"], "failed")
@@ -309,6 +314,89 @@ class MotionServoOwnershipTest(unittest.TestCase):
             controller._stop_servo_locked()
         input_source.assert_called_once_with(motion_module.McInputAction.INPUTACTION_DELETE,
                                              missing_ok=True, call_timeout_sec=0.1)
+
+
+
+class ServiceCallTest(unittest.TestCase):
+    """The real call(), with only the ROS client and executor replaced."""
+
+    def setUp(self):
+        self.motion = load_motion_module()
+        self.motion.SetMcAction.Request = type("Request", (), {})
+        self.controller = controller = self.motion.MotionController.__new__(self.motion.MotionController)
+        controller.lock = threading.Lock()
+        controller.rpc_lock = threading.Lock()
+        controller.cancel = threading.Event()
+        controller.close_deadline = None
+        controller.node = Mock()
+        controller.executor = Mock()
+        self.client = Mock(srv_name="service")
+        self.client.wait_for_service.return_value = self.client.service_is_ready.return_value = True
+        self.future = self.client.call_async.return_value
+        self.future.done.return_value = True
+
+    def entry_request(self):
+        request = self.motion.SetMcAction.Request()
+        request.header = Mock()
+        request.command = Mock(action_desc=self.motion.waist.CUSTOM_UPPER[0])
+        return request
+
+    def test_input_source_reaches_the_service_with_and_without_a_servo_timeout(self):
+        motion, controller = self.motion, self.controller
+        motion.SetMcInputSource.Request = Mock
+        motion.CommonState.UNKNOWN, motion.CommonState.SUCCESS = 0, 1
+        response = self.future.result.return_value.response
+        response.header.code, response.state.value = 0, 1
+        controller.source = self.client
+        spin = controller.executor.spin_until_future_complete
+
+        controller.input_source(motion.McInputAction.INPUTACTION_ADD)
+        spin.assert_called_with(self.future, timeout_sec=2)
+        self.client.service_is_ready.assert_not_called()
+
+        self.client.wait_for_service.reset_mock()
+        with controller.lock:  # the servo paths already hold it
+            controller.input_source(motion.McInputAction.INPUTACTION_DELETE, call_timeout_sec=0.1)
+        spin.assert_called_with(self.future, timeout_sec=0.1)
+        self.client.wait_for_service.assert_not_called()
+
+    def test_a_stop_before_waist_entry_never_dispatches_the_mode_request(self):
+        self.client.wait_for_service.side_effect = lambda **_: self.controller.cancel.set() or True
+        with self.assertRaises(self.motion.MotionCancelled):
+            self.controller.call(self.client, self.entry_request(), keep=Mock())
+        self.client.call_async.assert_not_called()
+        self.assertFalse(self.controller.rpc_lock.locked())
+
+    def test_waist_entry_dispatches_under_the_state_lock_and_waits_without_it(self):
+        controller, seen = self.controller, []
+        self.client.call_async.side_effect = lambda _: seen.append(
+            (controller.lock.locked(), controller.rpc_lock.locked())) or self.future
+        controller.executor.spin_until_future_complete.side_effect = lambda *_, **__: seen.append(
+            (controller.lock.locked(), controller.rpc_lock.locked()))
+        controller.call(self.client, self.entry_request())
+        self.assertEqual(seen, [(True, True), (False, True)])
+        self.assertFalse(controller.rpc_lock.locked())
+
+    def test_waist_entry_waiting_for_the_executor_leaves_it_to_a_servo_call(self):
+        """self.lock before rpc_lock on both paths: neither thread can hold one and want the other."""
+        controller, order = self.controller, []
+        controller.lock = Mock(wraps=controller.lock, __enter__=lambda _: order.append("lock"),
+                               __exit__=lambda *_: None)
+        controller.rpc_lock = Mock(acquire=lambda: order.append("rpc_lock"), release=Mock())
+        controller.call(self.client, self.entry_request())
+        self.assertEqual(order, ["lock", "rpc_lock"])
+
+    def test_a_failed_call_releases_the_executor(self):
+        for name, prepare, error in (
+                ("dispatch", lambda: setattr(self.client.call_async, "side_effect", OSError("gone")), "gone"),
+                ("timeout", lambda: setattr(self.client.call_async, "side_effect", None)
+                    or setattr(self.future.done, "return_value", False), "服务超时")):
+            with self.subTest(name):
+                prepare()
+                with self.assertRaisesRegex(Exception, error):
+                    self.controller.call(self.client, Mock())
+                self.assertFalse(self.controller.rpc_lock.locked())
+        self.client.remove_pending_request.assert_called_once_with(self.future)
 
 
 if __name__ == "__main__":
